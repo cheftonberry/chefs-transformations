@@ -10,8 +10,8 @@ Add animated transformations and saved forms to your actors in **D&D5e** and **P
    ![Actor context menu showing Configure Transformations](assets/screenshots/actor-right-click.png)
 
 3. On the **Animation** tab, choose an animation, optional audio, and **Sustain Aura**. Use **Set as Campaign Default** to apply these settings as the campaign default.
-4. On **Transformation Presets**, drag in the actor you want to transform into, configure its options, and save.
-5. Use the token’s **Transformations** button to choose a saved form or **Revert to original form**.
+4. On **Transformation Presets**, drag in the actor you want to transform into, configure its options, give the preset a custom name if desired, and save.
+5. Use the token’s **Transformations** button to choose a saved form by its name and portrait, or **Revert to original form**.
 
 Each form preset captures the animation, audio, and sustain settings selected when you create it. To change them, remove and recreate that preset with your new settings.
 

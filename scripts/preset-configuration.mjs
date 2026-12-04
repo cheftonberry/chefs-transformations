@@ -1,6 +1,13 @@
 import {getAnimationCatalog} from "./animation-catalog.mjs";
 const MODULE_ID = "chefs-transformations";
 
+export function presetAudioName(src) {
+  if (!src) return "None";
+  const filename = String(src).split(/[?#]/, 1)[0].split(/[\\/]/).pop();
+  try { return decodeURIComponent(filename) || "None"; }
+  catch { return filename || "None"; }
+}
+
 export function readTransformationPresets(actor) {
   const entries = actor?.getFlag(MODULE_ID, "transformationPresets");
   return Array.isArray(entries) ? entries.filter(entry => entry?.id && entry?.actorUuid) : [];
@@ -91,16 +98,32 @@ export function renderTransformationPresetPage(panel, context, state, render) {
       <div class="ctfx-preset-list">${state.transformationPresets.length ? state.transformationPresets.map(entry => `
         <div class="ctfx-preset-entry" data-preset-id="${escapePresetText(entry.id)}">
           <div class="ctfx-preset-entry-header">
-            <span><strong>${escapePresetText(entry.name)}</strong></span>
+            <label class="ctfx-preset-name"><input type="text" data-ctfx="preset-name" aria-label="Transformation name" value="${escapePresetText(entry.name)}" placeholder="Name this transformation"></label>
             <button type="button" data-ctfx="remove-preset" aria-label="Remove ${escapePresetText(entry.name)}"><i class="fa-solid fa-xmark"></i></button>
           </div>
-          <div class="ctfx-preset-details"><span>Animation: ${escapePresetText(animations[entry.animationPresetId ?? currentAnimationId]?.name ?? "None")}</span><span>Sustain Aura: ${(entry.sustainAura ?? state.sustainAura) ? "On" : "Off"}</span><span>Audio: ${escapePresetText((entry.audioSrc ?? state.audioSrc) ? (entry.audioSrc ?? state.audioSrc).split("/").pop() : "None")}</span></div>
+          <div class="ctfx-preset-details"><span>Animation: ${escapePresetText(animations[entry.animationPresetId ?? currentAnimationId]?.name ?? "None")}</span><span>Sustain Aura: ${(entry.sustainAura ?? state.sustainAura) ? "On" : "Off"}</span><span class="ctfx-preset-audio" title="${escapePresetText(presetAudioName(entry.audioSrc ?? state.audioSrc))}">Audio: ${escapePresetText(presetAudioName(entry.audioSrc ?? state.audioSrc))}</span></div>
         </div>`).join("") : `<p class="ctfx-no-presets">No transformation presets saved yet.</p>`}</div>
     </div>
   </div>`;
   panel.querySelector('[data-ctfx="gm-only"]').addEventListener("change", event => {
     state.transformationsGmOnly = event.target.checked;
   });
+  for (const input of panel.querySelectorAll('[data-ctfx="preset-name"]')) {
+    const id = input.closest("[data-preset-id]").dataset.presetId;
+    const entry = state.transformationPresets.find(item => item.id === id);
+    if (!entry) continue;
+    input.addEventListener("input", () => {
+      const name = input.value.trim();
+      if (!name) return;
+      entry.name = name;
+      input.closest("[data-preset-id]").querySelector('[data-ctfx="remove-preset"]')
+        ?.setAttribute("aria-label", `Remove ${name}`);
+    });
+    input.addEventListener("blur", () => { input.value = entry.name; });
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter") { event.preventDefault(); input.blur(); }
+    });
+  }
   const addActor = async event => {
     event.preventDefault();
     if (!game.user.isGM) return;

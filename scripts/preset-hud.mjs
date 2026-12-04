@@ -41,14 +41,20 @@ export function registerTransformationHud(activate, revert) {
   });
 }
 
-function openTransformationList(token, activate, revert) {
+async function openTransformationList(token, activate, revert) {
   const actor = transformationHostActor(token);
   const current = token.document.getFlag(MODULE_ID, "manualTransformation") || (game.system.id === "dnd5e" && actor?.isPolymorphed);
   if (!canUseTransformations(actor) && !(current && canManageTransformations(actor))) return;
   const entries = readTransformationPresets(actor);
+  const artwork = await Promise.all(entries.map(async entry => {
+    try {
+      const target = await fromUuid(entry.actorUuid);
+      return target?.img || "icons/svg/mystery-man.svg";
+    } catch { return "icons/svg/mystery-man.svg"; }
+  }));
   const content = `<div class="ctfx-hud-list">
     ${current ? `<button type="button" data-ctfx-revert="true"><i class="fa-solid fa-rotate-left"></i> Revert to original form</button>` : ""}
-    ${entries.map(entry => `<button type="button" data-ctfx-preset="${escapePresetText(entry.id)}" ${current ? "disabled" : ""}><i class="fa-solid fa-hurricane"></i> ${escapePresetText(entry.name)}</button>`).join("")}
+    ${entries.map((entry, index) => `<button type="button" data-ctfx-preset="${escapePresetText(entry.id)}" ${current ? "disabled" : ""}><img class="ctfx-form-icon" src="${escapePresetText(artwork[index])}" alt=""><span>${escapePresetText(entry.name)}</span></button>`).join("")}
   </div>`;
   const dialog = new foundry.applications.api.DialogV2({
     window: {title: `Transformations: ${actor.name}`},
@@ -56,6 +62,11 @@ function openTransformationList(token, activate, revert) {
     buttons: [{action: "close", label: "Close", type: "button"}]
   });
   dialog.addEventListener("render", () => {
+    for (const img of dialog.element.querySelectorAll(".ctfx-form-icon")) {
+      const fallback = () => { img.src = "icons/svg/mystery-man.svg"; };
+      img.addEventListener("error", fallback, {once: true});
+      if (img.complete && !img.naturalWidth) fallback();
+    }
     dialog.element.querySelector('[data-ctfx-revert]')?.addEventListener("click", async () => {
       dialog.close();
       try { await revert(token); } catch (error) { ui.notifications.error(error.message); console.error(error); }

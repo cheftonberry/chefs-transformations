@@ -17,9 +17,20 @@
 .ctfx-configuration .ctfx-preset-list { display: grid; gap: 7px; }
 .ctfx-configuration .ctfx-preset-entry { display: grid; gap: 10px; padding: 10px; border: 1px solid #ffffff18; border-radius: 6px; }
 .ctfx-configuration .ctfx-preset-entry-header { display: flex; align-items: center; gap: 6px; }
+.ctfx-configuration .ctfx-preset-name { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.ctfx-configuration .ctfx-preset-name > span { font-size: 12px; }
+.ctfx-configuration .ctfx-preset-name input { width: 100%; }
 .ctfx-configuration .ctfx-preset-entry-header span { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .ctfx-configuration .ctfx-preset-entry button { width: auto; min-height: 28px; padding: 0 8px; }
 .ctfx-configuration .ctfx-preset-details { display: flex; flex-wrap: wrap; gap: 5px 14px; font-size: 12px; opacity: .8; }
+.ctfx-configuration .ctfx-preset-page,
+.ctfx-configuration .ctfx-preset-body,
+.ctfx-configuration .ctfx-preset-list,
+.ctfx-configuration .ctfx-preset-entry { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.ctfx-configuration .ctfx-preset-details > span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.ctfx-configuration .ctfx-preset-details > .ctfx-preset-audio {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .ctfx-configuration .ctfx-no-presets { margin: 0; opacity: .65; font-size: 13px; }
 .ctfx-configuration .ctfx-pf2e-form { display: grid; gap: 14px; }
 .ctfx-configuration .ctfx-pf2e-heading p { margin: 5px 0 0; font-size: 12px; opacity: .75; }
@@ -28,6 +39,19 @@
 .ctfx-configuration .ctfx-pf2e-token-options label { display: flex; align-items: center; gap: 9px; }
 .ctfx-configuration .ctfx-hud-list { display: grid; gap: 7px; }
 .ctfx-configuration .ctfx-hud-list button { width: 100%; text-align: left; }
+.ctfx-configuration .ctfx-hud-list button[data-ctfx-preset] {
+  display: flex; align-items: center; justify-content: flex-start;
+  gap: 10px; padding: 6px 10px; min-height: 48px;
+}
+.ctfx-configuration .ctfx-form-icon {
+  width: 36px; height: 36px; flex: 0 0 36px;
+  box-sizing: border-box; object-fit: contain; padding: 2px;
+  border: 1px solid #a9936a; border-radius: 4px;
+  background: #00000030;
+}
+.ctfx-configuration .ctfx-hud-list button[data-ctfx-preset] span {
+  white-space: normal; overflow-wrap: anywhere;
+}
 .ctfx-configuration .form-footer button[hidden] { display: none; }
 .ctfx-configuration .ctfx-panel {
   box-sizing: border-box;
