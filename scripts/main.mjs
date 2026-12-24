@@ -6,8 +6,8 @@ import {createPf2eTemporaryActor, cleanupPf2eTemporaryActor, cleanupOrphanedPf2e
 import { BUILTIN_PRESETS } from "./builtin-presets.mjs";
 import {registerPackSettings} from "./pack-manager.mjs";
 import {getAnimationCatalog} from "./animation-catalog.mjs";
-import { configureTokenTransition } from "./token-transition.mjs";
-import { createEffectSize, updateEffectSize, tokenEffectSize } from "./effect-size.mjs";
+import { centeredResize, configureTokenTransition } from "./token-transition.mjs";
+import { EFFECT_RESIZE_MS, createEffectSize, updateEffectSize, tokenEffectSize } from "./effect-size.mjs";
 import { crossfadeToken, cancelTokenCrossfades } from "./snapshot-crossfade.mjs";
 import { createTransformationCue } from "./transformation-cue.mjs";
 
@@ -17,6 +17,8 @@ const SUPPORTED_SYSTEMS = new Set(["dnd5e", "pf2e"]);
 
 const transformingSelections = new Map();
 const crossfadeTokens = new Set();
+const resizingTokens = new WeakSet();
+const revertingUnlinked = new WeakSet();
 const activeEffects = new Map();
 const audioWithoutEffect = new Map();
 const transformationCues = new Map();
@@ -55,8 +57,8 @@ Hooks.once("ready", async () => {
   transformationAudio = createTransformationAudio(game);
   registerTransformationHud(activateTransformationPreset, revertTransformationPreset);
   registerManualTransformationHooks();
-  patchTokenCrossfade();
   if (game.system.id === "dnd5e") {
+    patchDndTokenResize();
     patchTransformationMethods();
   }
 });
@@ -84,23 +86,57 @@ Hooks.on("deleteToken", document => {
     .catch(error => console.error(`${MODULE_ID} | Temporary form cleanup failed`, error)), 0);
 });
 
-function patchTokenCrossfade() {
-  const proto = CONFIG.Token.objectClass?.prototype;
-  const patched = Symbol.for(`${MODULE_ID}.crossfade`);
-  if ( !proto?.animate || proto[patched] ) return;
-  const animate = proto.animate;
-  proto.animate = async function(to, options = {}) {
-    if ( !options.ctfxCrossfade ) return animate.call(this, to, options);
-    if ( this.destroyed ) return;
-    const { ctfxCrossfade, ...updateOptions } = options;
-    return crossfadeToken(this, {
-      duration: options.duration ?? 600,
-      // Foundry commits texture paths into its private animation state at the
-      // end of animate(). Redrawing alone does not apply the destination.
-      applyUpdate: () => animate.call(this, to, { ...updateOptions, duration: 0, chain: false })
-    });
+// D&D5e supplies its own token updates. Foundry computes movement waypoints
+// inside _preUpdate, before the preUpdateToken hook, so adjust the same update
+// before those calculations. Only the current form swap can opt a token in.
+function patchDndTokenResize() {
+  const proto = CONFIG.Token.documentClass?.prototype;
+  const patched = Symbol.for(`${MODULE_ID}.centerResize`);
+  if (!proto?._preUpdate || proto[patched]) return;
+  const preUpdate = proto._preUpdate;
+  proto._preUpdate = function(changes, ...args) {
+    if (resizingTokens.has(this) && ("width" in changes || "height" in changes)) {
+      Object.assign(changes, centeredResize(this, changes));
+    }
+    return preUpdate.call(this, changes, ...args);
   };
-  Object.defineProperty(proto, patched, { value: true });
+
+  // D&D5e uses recursive:false to restore a linked token. Foundry v14 then
+  // wraps even x/y in ForcedReplacement before checking scene regions.
+  // Give geometry a plain snapshot, preserving the actual database operation.
+  const identifyRegions = proto._identifyRegions;
+  const Replacement = foundry.data?.operators?.ForcedReplacement;
+  const movementFields = CONFIG.Token.documentClass.MOVEMENT_FIELDS;
+  if (identifyRegions && Replacement?.get && movementFields) {
+    proto._identifyRegions = function(changes, ...args) {
+      if (changes && resizingTokens.has(this) && movementFields.some(k => changes[k] instanceof Replacement)) {
+        changes = {...changes};
+        for (const key of movementFields) {
+          if (changes[key] instanceof Replacement) changes[key] = Replacement.get(changes[key]);
+        }
+      }
+      return identifyRegions.call(this, changes, ...args);
+    };
+  }
+  Object.defineProperty(proto, patched, {value: true});
+
+  // D&D5e reverts synthetic actors by creating a replacement from the old
+  // token's data before deleting it. Match that exact scene and source token.
+  Hooks.on("preCreateToken", (replacement, data, options = {}) => {
+    const current = replacement.parent?.tokens?.get(data._id);
+    if (!revertingUnlinked.has(current)) return;
+    options.animate = false;
+    const position = centeredResize(current, replacement);
+    if (position) replacement.updateSource(position);
+  });
+}
+
+// The old mesh is still available until the next render pass.
+function showFormChange(document) {
+  const token = document.object;
+  if (!canvas.ready || document.parent !== canvas.scene || !token?.mesh || token.destroyed) return;
+  void crossfadeToken(token, {duration: EFFECT_RESIZE_MS})
+    .catch(error => console.error(MODULE_ID, "Form redraw failed", error));
 }
 
 Hooks.on("canvasReady", () => {
@@ -177,7 +213,10 @@ function syncManualTransformation(token, {resume = false} = {}) {
 }
 
 function registerManualTransformationHooks() {
-  Hooks.on("updateToken", document => syncManualTransformation(document.object));
+  Hooks.on("updateToken", (document, changes, options) => {
+    if (options?.ctfxCrossfades?.[document.id]) showFormChange(document);
+    syncManualTransformation(document.object);
+  });
   Hooks.on("canvasReady", () => {
     manualVisuals.clear();
     for (const token of canvas.tokens?.placeables ?? []) syncManualTransformation(token, {resume: true});
@@ -238,6 +277,11 @@ async function releasePf2eTemporaryForm(document, actorId) {
   catch (error) { console.warn(`${MODULE_ID} | Temporary form cleanup deferred`, error); }
 }
 
+function updateFormToken(document, changes) {
+  Object.assign(changes, centeredResize(document, changes));
+  return document.update(changes, {animate: false});
+}
+
 async function activateTransformationPreset(token, entry) {
   if (!SUPPORTED_SYSTEMS.has(game.system.id)) throw new Error("Transformation presets are supported only in D&D5e and PF2e.");
   if (!canUseTransformations(token.actor)) throw new Error("You cannot use this character's transformations.");
@@ -292,10 +336,10 @@ async function activateTransformationPreset(token, entry) {
     changes.bar1 = foundry.utils.deepClone(targetToken.bar1);
     changes.bar2 = foundry.utils.deepClone(targetToken.bar2);
     crossfadeTokens.add(document.uuid);
-    try { await document.update(changes); } finally { crossfadeTokens.delete(document.uuid); }
+    try { await updateFormToken(document, changes); } finally { crossfadeTokens.delete(document.uuid); }
   } catch (error) {
     try {
-      await document.update({
+      await updateFormToken(document, {
         actorId: state.original.actorId, actorLink: state.original.actorLink,
         "texture.src": state.original.texture, width: state.original.width, height: state.original.height,
         name: state.original.name, sight: state.original.sight,
@@ -340,7 +384,7 @@ async function revertTransformationPreset(token) {
   }
   crossfadeTokens.add(document.uuid);
   try {
-    await document.update(changes);
+    await updateFormToken(document, changes);
     await document.unsetFlag(MODULE_ID, "manualTransformation");
   } finally { crossfadeTokens.delete(document.uuid); }
   if (state.temporaryActorId) await releasePf2eTemporaryForm(document, state.temporaryActorId);
@@ -668,7 +712,10 @@ function patchTransformationMethods() {
     }
     try {
       await Promise.all(cues.map(cue => cue.ready));
-      if ( preset ) for ( const token of tokens.filter(Boolean) ) crossfadeTokens.add(token.document.uuid);
+      for (const token of tokens.filter(Boolean)) {
+        resizingTokens.add(token.document);
+        crossfadeTokens.add(token.document.uuid);
+      }
       const result = await transformInto.call(this, source, settings, nativeOptions);
       if (result == null) stopAudio();
       else if (!audioBoundToAnimation) {
@@ -690,25 +737,33 @@ function patchTransformationMethods() {
     } finally {
       for ( const cue of cues ) cue.release();
       for ( const token of tokens.filter(Boolean) ) transformationCues.delete(token.document.uuid);
-      for ( const token of tokens.filter(Boolean) ) crossfadeTokens.delete(token.document.uuid);
+      for (const token of tokens.filter(Boolean)) {
+        resizingTokens.delete(token.document);
+        crossfadeTokens.delete(token.document.uuid);
+      }
       transformingSelections.delete(this.uuid);
     }
   };
 
   if ( revertOriginalForm ) proto.revertOriginalForm = async function(options) {
     const tokens = this.isToken ? [this.token?.object] : this.getActiveTokens?.() ?? [];
-    const hasEffect = Boolean(this.getFlag(MODULE_ID, "preset"))
-      || tokens.some(token => token && activeEffects.has(token.document.uuid));
+    const unlinked = this.isToken ? this.token : null;
     for ( const token of tokens.filter(Boolean) ) {
       fadeEffect(token.document.uuid);
       audioWithoutEffect.get(token.document.uuid)?.();
       audioWithoutEffect.delete(token.document.uuid);
+      resizingTokens.add(token.document);
+      crossfadeTokens.add(token.document.uuid);
     }
-    if ( hasEffect ) for ( const token of tokens.filter(Boolean) ) crossfadeTokens.add(token.document.uuid);
+    if (unlinked) revertingUnlinked.add(unlinked);
     try {
       return await revertOriginalForm.call(this, options);
     } finally {
-      if ( hasEffect ) for ( const token of tokens.filter(Boolean) ) crossfadeTokens.delete(token.document.uuid);
+      if (unlinked) revertingUnlinked.delete(unlinked);
+      for (const token of tokens.filter(Boolean)) {
+        resizingTokens.delete(token.document);
+        crossfadeTokens.delete(token.document.uuid);
+      }
     }
   };
   Object.defineProperty(proto, PATCHED, { value: true });

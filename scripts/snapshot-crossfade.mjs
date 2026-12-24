@@ -85,15 +85,11 @@ function refreshDestinationSize(token) {
   token.applyRenderFlags();
 }
 
-export async function crossfadeToken(token, { duration = 600, applyUpdate, onReady } = {}) {
-  if ( typeof applyUpdate !== "function" ) throw new TypeError("A token destination update is required");
+export async function crossfadeToken(token, { duration = 600 } = {}) {
   running.get(token)?.();
   const renderer = canvas.app?.renderer;
   let outgoing, incoming, capturing = false, cancelled = false, cleaned = false;
   let frame, finish;
-  let updatePromise;
-  // Commit exactly once, including when snapshot capture fails first.
-  const commit = () => updatePromise ??= Promise.resolve().then(applyUpdate);
   const hiddenMeshes = new Map();
   const hideLiveMesh = () => {
     if ( capturing || cleaned ) return;
@@ -122,21 +118,11 @@ export async function crossfadeToken(token, { duration = 600, applyUpdate, onRea
   running.set(token, cancel);
   try {
     if ( renderer && token.isVisible !== false && token.mesh?.renderable ) outgoing = snapshot(token.mesh, renderer);
-    // Keep the outgoing image on screen while the live token loads/redraws.
-    // The native update runs instantly underneath this cover. Its destination
-    // state must be committed before drawing/capturing the incoming token.
+    // The update has already committed with native animation disabled.
     if ( outgoing ) {
       renderer.on("prerender", hideLiveMesh);
       hideLiveMesh();
     }
-    token.stopAnimation({ reset: false });
-    await commit();
-    if ( cancelled || token.destroyed ) return;
-    // Foundry animates width/height through its movement context, separately
-    // from the texture transition intercepted above. End that context at the
-    // updated document state; otherwise the old footprint can linger until
-    // the next manual token move.
-    token.stopAnimation({ reset: true });
     // Fulfil the pending redraw ourselves and await it. Otherwise applying
     // its leftover redraw flag starts another asynchronous clear/load cycle
     // just as the incoming image is captured.
@@ -156,7 +142,6 @@ export async function crossfadeToken(token, { duration = 600, applyUpdate, onRea
     finally { capturing = false; hideLiveMesh(); }
     if ( !incoming ) return;
     incoming.container.alpha = 0;
-    onReady?.();
     const started = performance.now();
     await new Promise(resolve => {
       finish = resolve;
@@ -174,10 +159,8 @@ export async function crossfadeToken(token, { duration = 600, applyUpdate, onRea
     // An unsupported snapshot renderer must not leave an invisible token.
     console.error("chefs-transformations | Snapshot crossfade failed", error);
     if ( !cancelled && !token.destroyed ) {
-      await commit();
-      token.stopAnimation({ reset: true });
       await token.draw();
       refreshDestinationSize(token);
     }
-  } finally { onReady?.(); cleanup(); }
+  } finally { cleanup(); }
 }
