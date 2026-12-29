@@ -1,28 +1,60 @@
-<div class="standard-form chefs-transformations-manager">
-  <section>
-    <h2>Import Transformation Pack</h2>
-    <p class="hint">Choose a Chef's Transformations ZIP downloaded from Patreon. Importing the same pack again updates it.</p>
-    <div class="form-group">
-      <label>Transformation Pack ZIP</label>
-      <div class="form-fields"><input type="file" name="transformationPack" accept=".zip,application/zip"></div>
+<div class="chefs-transformations-manager">
+  <header class="ctfx-library-heading">
+    <div>
+      <strong>Animation library</strong>
+      <small>{{total}} animations available in this world</small>
     </div>
-    <button type="button" data-action="import"><i class="fa-solid fa-file-import"></i> Import Transformation Pack</button>
-    <div class="chefs-transformations-import-status" data-import-status role="status" aria-live="polite" hidden>
-      <i class="fa-solid fa-spinner fa-spin"></i><span>Starting import…</span>
-    </div>
-  </section>
-  <section>
-    <h2>Installed Packs</h2>
-    <div class="chefs-transformations-import-status" data-removal-status role="status" aria-live="polite" hidden>
-      <i class="fa-solid fa-spinner fa-spin"></i><span>Removing transformation pack…</span>
-    </div>
+    <button type="button" data-action="gallery"><i class="fa-solid fa-film" aria-hidden="true"></i> Animation Gallery</button>
+  </header>
+
+  <section aria-labelledby="ctfx-installed-heading">
+    <h2 id="ctfx-installed-heading">Installed packs <span>{{packs.length}}</span></h2>
     {{#if packs.length}}
-      <ol class="chefs-transformations-pack-list">
+    <ul class="ctfx-pack-list">
       {{#each packs}}
-        <li><div><strong>{{title}}</strong><span>Version {{version}} · {{animations.length}} transformation(s)</span></div>
-          <button type="button" data-action="remove" data-pack-id="{{id}}" aria-label="Remove {{title}}"><i class="fa-solid fa-trash"></i></button></li>
+      <li>
+        <div class="ctfx-pack-details">
+          <strong>{{title}}</strong>
+          {{#if update}}
+          <a class="ctfx-pack-update" href="{{update.url}}" target="_blank" rel="noopener noreferrer" title="Get v{{update.version}} on Patreon and reimport the ZIP" aria-label="Update available for {{title}}. Get version {{update.version}} on Patreon."><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Update available</a>
+          {{/if}}
+          <small>Version {{version}}{{#if update}} → {{update.version}}{{/if}} &middot; {{count}} {{#if single}}animation{{else}}animations{{/if}}</small>
+        </div>
+        <div class="ctfx-pack-art">
+          {{#each previews}}<img src="{{src}}" alt="{{name}}" title="{{name}}" draggable="false">{{/each}}
+        </div>
+        <button type="button" data-action="remove" data-pack-id="{{id}}" data-pack-name="{{title}}" title="Uninstall {{title}} and delete its videos" aria-label="Uninstall {{title}} and delete its videos">
+          <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
+        </button>
+      </li>
       {{/each}}
-      </ol>
-    {{else}}<p class="notification info">No additional transformation packs are installed.</p>{{/if}}
+    </ul>
+    {{else}}
+    <div class="ctfx-pack-empty">
+      <i class="fa-solid fa-box-open" aria-hidden="true"></i>
+      <div><strong>Only core animations installed</strong>
+      <small>Open the gallery to preview more packs.</small></div>
+    </div>
+    {{/if}}
+  </section>
+
+  <section aria-labelledby="ctfx-import-heading">
+    <h2 id="ctfx-import-heading">Import a pack</h2>
+    <input type="file" name="transformationPack" accept=".zip,application/zip" hidden>
+    <div class="ctfx-pack-drop" data-drop>
+      <button type="button" data-browse>
+        <i class="fa-solid fa-file-zipper" aria-hidden="true"></i>
+        <span><strong data-filename>Drop a pack ZIP here or click to browse</strong>
+        <small data-filesize>Choose the ZIP from Patreon without extracting it.</small></span>
+      </button>
+      <button type="button" data-clear aria-label="Clear selected ZIP" title="Clear selected ZIP" hidden>
+        <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="ctfx-pack-status" role="status" aria-live="polite" data-import-status hidden></div>
+    <div class="ctfx-pack-footer">
+      <small>Reimport a ZIP to update changed videos.</small>
+      <button type="button" data-action="import" disabled><i class="fa-solid fa-file-import" aria-hidden="true"></i> <span>Import pack</span></button>
+    </div>
   </section>
 </div>

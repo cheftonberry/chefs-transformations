@@ -1,8 +1,8 @@
 {
   "id": "chefs-transformations",
   "title": "Chef’s Transformations",
-  "description": "Configure D&D5e and PF2e actor transformation animations and saved forms from the Actors directory context menu.",
-  "version": "1.2.1",
+  "description": "Save forms, preview animations with sound, and transform or revert from the token HUD in D&D 5e and Pathfinder 2e.",
+  "version": "1.3.0",
   "compatibility": {
     "minimum": "13",
     "verified": "14"
@@ -21,11 +21,12 @@
   "styles": [
     "styles/transformation-fx.css",
     "styles/token-effects.css",
-    "styles/pack-manager.css"
+    "styles/pack-manager.css",
+    "styles/animation-gallery.css"
   ],
   "socket": true,
   "url": "https://github.com/cheftonberry/chefs-transformations",
+  "bugs": "https://github.com/cheftonberry/chefs-transformations/issues",
   "manifest": "https://github.com/cheftonberry/chefs-transformations/releases/latest/download/module.json",
-  "download": "https://github.com/cheftonberry/chefs-transformations/releases/download/1.2.1/module.zip",
-  "bugs": "https://github.com/cheftonberry/chefs-transformations/issues"
+  "download": "https://github.com/cheftonberry/chefs-transformations/releases/download/1.3.0/module.zip"
 }

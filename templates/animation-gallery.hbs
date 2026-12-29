@@ -1,0 +1,48 @@
+<div class="ctfx-library">
+  <div class="ctfx-screen">
+    {{#if canChoose}}<p data-target hidden></p>{{/if}}
+    <div class="ctfx-viewer">
+      <div data-surface><video playsinline preload="metadata" controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback draggable="false"></video></div>
+      <div class="ctfx-transport" role="group" aria-label="Preview controls">
+        <input type="range" data-seek min="0" max="1" step="0.01" value="0" aria-label="Preview position">
+        <button type="button" data-toggle-play aria-label="Play preview"><i aria-hidden="true"></i></button>
+        <span data-clock></span>
+        <button type="button" data-toggle-mute aria-label="Mute preview"><i aria-hidden="true"></i></button>
+        <input type="range" data-volume min="0" max="1" step="0.05" value="1" aria-label="Preview volume">
+      </div>
+      <p data-error role="alert" hidden>This preview could not load. Check the module’s gallery files.</p>
+    </div>
+    <div class="ctfx-caption">
+      <div aria-live="polite"><strong data-title></strong><span data-source></span></div>
+      {{#if canChoose}}
+      <button type="button" data-use hidden><i class="fa-solid fa-check" aria-hidden="true"></i> Use animation</button>
+      {{/if}}
+      <a data-pack-link hidden target="_blank" rel="noopener noreferrer"><span>Download here</span> <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
+    </div>
+    <p data-no-preview hidden>No gallery preview is available for this animation.</p>
+  </div>
+
+  <div class="ctfx-collections">
+    {{#each groups}}
+    <section aria-label="{{name}}">
+      <div class="ctfx-pack-heading">
+        <strong>{{name}}</strong>
+        {{#if update}}
+        <a class="ctfx-pack-update" href="{{update.url}}" target="_blank" rel="noopener noreferrer" aria-label="Update available for {{name}}. Get version {{update.version}} on Patreon." title="Installed v{{update.installed}} · Available v{{update.version}}. Get the new ZIP on Patreon and reimport it."><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Update available</a>
+        {{else}}
+        <span class="{{#if complete}}ctfx-ready{{/if}}">{{#if complete}}<i class="fa-solid fa-check" aria-hidden="true"></i> {{/if}}{{status}}</span>{{/if}}
+        {{#if url}}<a href="{{url}}" target="_blank" rel="noopener noreferrer">Download here <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>{{/if}}
+      </div>
+      <div class="ctfx-clips">
+        {{#each clips}}
+        <button type="button" data-clip="{{id}}" aria-pressed="false" title="Preview {{name}}" aria-label="Preview {{name}}, {{#if installed}}ready to use{{else}}not installed{{/if}}">
+          {{#if thumbnail}}<img draggable="false" src="{{thumbnail}}" alt="" width="80" height="80">{{else}}<i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>{{/if}}
+          <span>{{name}}</span>
+        </button>
+        {{/each}}
+      </div>
+    </section>
+    {{/each}}
+    <p class="ctfx-install-hint">Import your Patreon ZIP in <strong>Manage Transformation Packs</strong>.</p>
+  </div>
+</div>

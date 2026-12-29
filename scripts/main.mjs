@@ -1,30 +1,34 @@
-import { createTransformationAudio } from "./transformation-audio.mjs";
+import { createTransformationAudio, registerAudioSettings } from "./transformation-audio.mjs";
 import { actorPresetId, registerActorConfiguration } from "./actor-configuration.mjs";
-import {readTransformationPresets, renderTransformationPresetPage} from "./preset-configuration.mjs";
+import {readTransformationPresets, renderTransformationEditor} from "./preset-configuration.mjs";
 import {canManageTransformations, canUseTransformations, registerTransformationHud, transformationHostActor} from "./preset-hud.mjs";
 import {createPf2eTemporaryActor, cleanupPf2eTemporaryActor, cleanupOrphanedPf2eTemporaryActors} from "./pf2e-temp-form.mjs";
-import { BUILTIN_PRESETS } from "./builtin-presets.mjs";
 import {registerPackSettings} from "./pack-manager.mjs";
 import {getAnimationCatalog} from "./animation-catalog.mjs";
 import { centeredResize, configureTokenTransition } from "./token-transition.mjs";
 import { EFFECT_RESIZE_MS, createEffectSize, updateEffectSize, tokenEffectSize } from "./effect-size.mjs";
-import { crossfadeToken, cancelTokenCrossfades } from "./snapshot-crossfade.mjs";
+import { crossfadeToken, cancelTokenCrossfades, preparePortrait, releasePortrait } from "./snapshot-crossfade.mjs";
 import { createTransformationCue } from "./transformation-cue.mjs";
+import { createFigurineAura, figurineProfile } from "./figurine-aura.mjs";
+import { createGroundEffect } from "./ground-effect.mjs";
 
 const MODULE_ID = "chefs-transformations";
-const DEFAULT_EFFECT = BUILTIN_PRESETS[0];
 const SUPPORTED_SYSTEMS = new Set(["dnd5e", "pf2e"]);
 
 const transformingSelections = new Map();
 const crossfadeTokens = new Set();
 const resizingTokens = new WeakSet();
 const revertingUnlinked = new WeakSet();
+const revertPresets = new WeakMap();
+const unlinkedPresets = new WeakMap();
+const pendingUnlinked = new WeakMap();
 const activeEffects = new Map();
-const audioWithoutEffect = new Map();
+const formDraws = new WeakMap();
 const transformationCues = new Map();
 let effectLayer = null;
 let transformationAudio;
 const EFFECT_FADE_MS = 750;
+const REVERT_LEAD_MS = 850;
 const PATCHED = Symbol.for(`${MODULE_ID}.patched`);
 
 Hooks.once("init", () => {
@@ -33,19 +37,30 @@ Hooks.once("init", () => {
   // Sidebar context options are built before ready, during the first render.
   registerActorConfiguration(openActorConfiguration);
   registerPackSettings();
+  registerAudioSettings(game, () => transformationAudio?.refreshVolume());
   game.settings.register(MODULE_ID, "campaignPreset", {
     scope: "world",
     config: false,
     type: String,
     default: ""
   });
-  game.settings.register(MODULE_ID, "campaignAudioDb", {scope: "world", config: false, type: Number, default: 0});
-  game.settings.register(MODULE_ID, "campaignAudio", {scope: "world", config: false, type: String, default: ""});
   game.settings.register(MODULE_ID, "campaignSustainAura", {
     scope: "world",
     config: false,
     type: Boolean,
     default: true
+  });
+  game.settings.register(MODULE_ID, "campaignMuteTransformation", {
+    scope: "world",
+    config: false,
+    type: Boolean,
+    default: false
+  });
+  game.settings.register(MODULE_ID, "campaignMuteSustain", {
+    scope: "world",
+    config: false,
+    type: Boolean,
+    default: false
   });
 });
 
@@ -55,7 +70,7 @@ Hooks.once("ready", async () => {
     cleanupOrphanedPf2eTemporaryActors().catch(error => console.error(`${MODULE_ID} | Temporary form cleanup failed`, error));
 
   transformationAudio = createTransformationAudio(game);
-  registerTransformationHud(activateTransformationPreset, revertTransformationPreset);
+  registerTransformationHud(activateTransformationPreset, revertTransformationPreset, openActorConfiguration, effectSettingsForTarget);
   registerManualTransformationHooks();
   if (game.system.id === "dnd5e") {
     patchDndTokenResize();
@@ -69,14 +84,30 @@ Hooks.on("dnd5e.transformActor", (host, source, data) => {
   const selection = transformingSelections.get(host.uuid);
   if ( !transformingSelections.has(host.uuid) ) return;
   foundry.utils.setProperty(data, `flags.${MODULE_ID}.preset`, selection?.presetId ?? "");
-  if ( selection ) foundry.utils.setProperty(data, `flags.${MODULE_ID}.activeSustainAura`, selection.sustainAura);
+  if (selection) {
+    foundry.utils.setProperty(data, `flags.${MODULE_ID}.activeSustainAura`, selection.sustainAura);
+    foundry.utils.setProperty(data, `flags.${MODULE_ID}.muteRevert`, selection.muteRevert);
+  }
 });
 
 // Mark transformation token updates so every connected client uses the same
 // snapshot crossfade without exposing the live mesh during its resize.
 Hooks.on("preUpdateToken", (document, changes, options) => {
   if ( !crossfadeTokens.has(document.uuid) ) return;
-  configureTokenTransition(document, changes, options);
+  if (!configureTokenTransition(document, changes, options)) return;
+  const choice = pendingUnlinked.get(document);
+  if (choice) {
+    // A synthetic actor can be rebuilt between transform and revert. Keep its
+    // one-shot selection on the token so another client can revert it too.
+    foundry.utils.setProperty(changes, `flags.${MODULE_ID}.formCue`, choice);
+  }
+  if (canvas.ready && document.parent === canvas.scene) preparePortrait(document.object);
+  // Share IDs and playback flags only. Each client resolves its own installed media.
+  const cue = revertPresets.get(document);
+  if (cue) {
+    const cues = options.ctfxReverts ??= {};
+    cues[document.id] = {...cue, size: document.object ? tokenEffectSize(document.object) : undefined};
+  }
 });
 
 Hooks.on("deleteToken", document => {
@@ -125,18 +156,39 @@ function patchDndTokenResize() {
   Hooks.on("preCreateToken", (replacement, data, options = {}) => {
     const current = replacement.parent?.tokens?.get(data._id);
     if (!revertingUnlinked.has(current)) return;
+    const cue = revertPresets.get(current);
     options.animate = false;
+    options.ctfxReplacedForm = {
+      ...cue, sourceId: current.id, size: current.object ? tokenEffectSize(current.object) : undefined
+    };
+    if (replacement.getFlag?.(MODULE_ID, "formCue"))
+      replacement.updateSource({[`flags.${MODULE_ID}.formCue`]: null});
     const position = centeredResize(current, replacement);
     if (position) replacement.updateSource(position);
   });
 }
 
-// The old mesh is still available until the next render pass.
-function showFormChange(document) {
+// The document already holds the new form, but the canvas still has the old
+// portrait until the next render pass. Capture it now, before any async work.
+function showFormChange(document, aura, source = document.object) {
   const token = document.object;
-  if (!canvas.ready || document.parent !== canvas.scene || !token?.mesh || token.destroyed) return;
-  void crossfadeToken(token, {duration: EFFECT_RESIZE_MS})
-    .catch(error => console.error(MODULE_ID, "Form redraw failed", error));
+  if (!canvas.ready || document.parent !== canvas.scene || !token || !source || token.destroyed) return;
+  // Foundry temporarily hides the live object and clears its texture
+  // while our snapshots are visible. Keep the outgoing profile until draw
+  // finishes, subject to the same sight check as the portraits.
+  const draw = {};
+  formDraws.set(token, draw);
+  void crossfadeToken(token, {
+    source,
+    duration: EFFECT_RESIZE_MS,
+    beforeFade: aura ? () => {
+      if (activeEffects.get(document.uuid) !== aura) return 0;
+      const lead = Math.max(0, aura.holdUntil - performance.now());
+      scheduleRevertFade(document.uuid, aura, lead + EFFECT_RESIZE_MS);
+      return lead;
+    } : undefined
+  }).catch(error => console.error(MODULE_ID, "Form redraw failed", error))
+    .finally(() => { if (formDraws.get(token) === draw) formDraws.delete(token); });
 }
 
 Hooks.on("canvasReady", () => {
@@ -170,12 +222,12 @@ function effectSettingsForTarget(actor, saved = {}) {
   const override = settingsActor.getFlag(MODULE_ID, "defaultPreset");
   return {
     id, preset,
+    muteTransformation: saved.muteTransformation ?? settingsActor.getFlag(MODULE_ID, "muteTransformation")
+      ?? (override == null && game.settings.get(MODULE_ID, "campaignMuteTransformation")),
+    muteSustain: saved.muteSustain ?? settingsActor.getFlag(MODULE_ID, "muteSustain")
+      ?? (override == null && game.settings.get(MODULE_ID, "campaignMuteSustain")),
     sustainAura: saved.sustainAura ?? settingsActor.getFlag(MODULE_ID, "sustainAura")
       ?? (override == null ? game.settings.get(MODULE_ID, "campaignSustainAura") : preset?.sustainAura !== false),
-    audioSrc: saved.audioSrc ?? settingsActor.getFlag(MODULE_ID, "audioSrc")
-      ?? (override == null ? game.settings.get(MODULE_ID, "campaignAudio") : ""),
-    audioDb: saved.audioDb ?? settingsActor.getFlag(MODULE_ID, "audioDb")
-      ?? (override == null ? game.settings.get(MODULE_ID, "campaignAudioDb") : 0)
   };
 }
 
@@ -185,37 +237,47 @@ function syncManualTransformation(token, {resume = false} = {}) {
   const key = token.document.uuid;
   const state = token.document.getFlag(MODULE_ID, "manualTransformation");
   const previous = manualVisuals.get(key);
-  if (previous?.id === state?.id) return;
+  if (previous === state?.id) return;
   if (previous) {
-    previous.stopAudio();
     manualVisuals.delete(key);
     fadeEffect(key);
   }
   if (!state) return;
   const actor = token.actor;
-  const {preset, sustainAura, audioSrc, audioDb} = effectSettingsForTarget(actor, state);
+  const {preset, sustainAura, muteTransformation, muteSustain} = effectSettingsForTarget(actor, state);
+  // Remember one-shot forms after reload too. Their next update is not a new intro.
+  manualVisuals.set(key, state.id);
   if (resume && !sustainAura) return;
-  if (preset) attachEffect(token, {...preset, sustainAura}, {resumeLoop: resume});
-  let stopAudio = () => {};
-  const authority = game.users.activeGM ?? game.users.find(user => user.active && actor.testUserPermission(user, "OWNER"));
-  if (!resume && audioSrc && authority?.id === game.user.id) {
-    stopAudio = transformationAudio.start(audioSrc, audioVolume(audioDb), {loop: sustainAura});
-    if (!preset && !sustainAura) setTimeout(stopAudio, 12000);
-  }
-  manualVisuals.set(key, {id: state.id, stopAudio});
+  if (preset) attachEffect(token, {...preset, sustainAura, muteTransformation, muteSustain}, {resumeLoop: resume});
   const effect = activeEffects.get(key);
-  if (effect) {
-    effect.stopAudio = stopAudio;
-    const animation = effect.introVideo ?? effect.video;
-    if (!sustainAura) animation.addEventListener("ended", stopAudio, {once: true});
-    animation.addEventListener("error", stopAudio, {once: true});
+  if (!resume && effect && (preset?.introAudioSrc || preset?.sustainAudioSrc)) {
+    const authority = game.users.activeGM ?? game.users.find(user => user.active && actor.testUserPermission(user, "OWNER"));
+    if (authority?.id === game.user.id) transformationAudio.bind(effect);
   }
 }
 
 function registerManualTransformationHooks() {
   Hooks.on("updateToken", (document, changes, options) => {
-    if (options?.ctfxCrossfades?.[document.id]) showFormChange(document);
-    syncManualTransformation(document.object);
+    const cue = options?.ctfxReverts?.[document.id];
+    const aura = cue && playRevertAura(document, cue);
+    if (options?.ctfxCrossfades?.[document.id]) showFormChange(document, aura);
+    if (!cue) syncManualTransformation(document.object);
+  });
+  Hooks.on("createToken", (document, options) => {
+    const cue = options?.ctfxReplacedForm;
+    if (!cue || game.system.id !== "dnd5e" || !canvas.ready || document.parent !== canvas.scene) return;
+    // The old token still exists, but Foundry is drawing the new one. Grab
+    // the former synchronously, before D&D5e deletes it on the next await.
+    const source = document.parent.tokens.get(cue.sourceId)?.object;
+    if (!source || source.destroyed || source === document.object || !document.object) {
+      playRevertAura(document, cue);
+      return;
+    }
+    const figure = figurineProfile(source, cue.id);
+    removeEffect(source.document.uuid);
+    const aura = playRevertAura(document, cue);
+    if (aura) aura.outgoingFigure = figure;
+    showFormChange(document, aura, source);
   });
   Hooks.on("canvasReady", () => {
     manualVisuals.clear();
@@ -297,14 +359,14 @@ async function activateTransformationPreset(token, entry) {
   const document = token.document;
   if (document.getFlag(MODULE_ID, "manualTransformation")) throw new Error("Revert this form before choosing another.");
   const settings = entry.settings ?? {};
-  const {id: animationPresetId, preset: animation, sustainAura, audioSrc, audioDb} = effectSettingsForTarget(token.actor, entry);
+  const {id: animationPresetId, preset: animation, sustainAura, muteTransformation, muteSustain} = effectSettingsForTarget(token.actor, entry);
   const originalToken = document.toObject();
   const temporary = await requestPf2eTemporaryForm(document, "create", {presetId: entry.id});
   const targetToken = temporary.token;
   const state = {
     id: foundry.utils.randomID(), presetId: entry.id, animationPresetId,
     temporaryActorId: temporary.actorId,
-    sustainAura, audioSrc, audioDb,
+    sustainAura, muteTransformation, muteSustain,
     original: {
       actorId: document.actorId, actorLink: document.actorLink,
       texture: document.texture.src, width: document.width, height: document.height,
@@ -336,7 +398,8 @@ async function activateTransformationPreset(token, entry) {
     changes.bar1 = foundry.utils.deepClone(targetToken.bar1);
     changes.bar2 = foundry.utils.deepClone(targetToken.bar2);
     crossfadeTokens.add(document.uuid);
-    try { await updateFormToken(document, changes); } finally { crossfadeTokens.delete(document.uuid); }
+    try { await updateFormToken(document, changes); }
+    finally { releasePortrait(token); crossfadeTokens.delete(document.uuid); }
   } catch (error) {
     try {
       await updateFormToken(document, {
@@ -384,9 +447,17 @@ async function revertTransformationPreset(token) {
   }
   crossfadeTokens.add(document.uuid);
   try {
+    if (state.animationPresetId) {
+      const {muteTransformation} = effectSettingsForTarget(token.actor, state);
+      revertPresets.set(document, {id: state.animationPresetId, audio: !muteTransformation});
+    }
     await updateFormToken(document, changes);
     await document.unsetFlag(MODULE_ID, "manualTransformation");
-  } finally { crossfadeTokens.delete(document.uuid); }
+  } finally {
+    releasePortrait(token);
+    revertPresets.delete(document);
+    crossfadeTokens.delete(document.uuid);
+  }
   if (state.temporaryActorId) await releasePf2eTemporaryForm(document, state.temporaryActorId);
 }
 
@@ -400,272 +471,57 @@ function openActorConfiguration(actor) {
   const presets = getAnimationCatalog();
   const initialPreset = presets[selected === "__campaign__" ? campaign : selected];
   const state = {
-    page: "animation",
+    editing: null, setCampaign: false, adding: false,
     transformationsGmOnly: actor.getFlag(MODULE_ID, "transformationsGmOnly") !== false,
     transformationPresets: structuredClone(readTransformationPresets(actor)),
     selected,
-    audioDb: normalizeAudioDb(actor.getFlag(MODULE_ID, "audioDb") ?? (selected === "__campaign__" ? game.settings.get(MODULE_ID, "campaignAudioDb") : 0)),
-    audioSrc: actor.getFlag(MODULE_ID, "audioSrc") ?? (selected === "__campaign__" ? game.settings.get(MODULE_ID, "campaignAudio") ?? "" : ""),
+    muteTransformation: actor.getFlag(MODULE_ID, "muteTransformation")
+      ?? (selected === "__campaign__" && game.settings.get(MODULE_ID, "campaignMuteTransformation")),
+    muteSustain: actor.getFlag(MODULE_ID, "muteSustain")
+      ?? (selected === "__campaign__" && game.settings.get(MODULE_ID, "campaignMuteSustain")),
     sustainAura: actor.getFlag(MODULE_ID, "sustainAura")
       ?? (selected === "__campaign__"
         ? game.settings.get(MODULE_ID, "campaignSustainAura")
         : initialPreset?.sustainAura !== false)
   };
-  const context = { actor };
   const dialog = new foundry.applications.api.DialogV2({
     window: { title: `Configure Transformations: ${actor.name}` },
-    classes: ["ctfx-configuration"],
-    position: { width: 600 },
+    classes: ["ctfx-configuration", "ctfx-studio"],
+    position: { width: 730 },
     content: '<div class="ctfx-panel"></div>',
-    buttons: [{ action: "save", label: "Save", icon: "fa-solid fa-check", default: true,
+    buttons: [{ action: "save", label: "Save changes", icon: "fa-solid fa-check", default: true,
       callback: async () => {
         if (!game.user.isGM) return;
-        await rememberSelection(context, state.selected);
-        if (state.selected === "__campaign__" && state.audioDb === normalizeAudioDb(game.settings.get(MODULE_ID, "campaignAudioDb"))) {
-          await actor.unsetFlag(MODULE_ID, "audioDb");
-        } else await actor.setFlag(MODULE_ID, "audioDb", state.audioDb);
-        if (state.selected === "__campaign__" && state.audioSrc === (game.settings.get(MODULE_ID, "campaignAudio") ?? "")) {
-          await actor.unsetFlag(MODULE_ID, "audioSrc");
-        } else await actor.setFlag(MODULE_ID, "audioSrc", state.audioSrc);
-        if (state.selected === "__campaign__"
-          && state.sustainAura === game.settings.get(MODULE_ID, "campaignSustainAura")) {
-          await actor.unsetFlag(MODULE_ID, "sustainAura");
-        } else await actor.setFlag(MODULE_ID, "sustainAura", state.sustainAura);
+        if (state.setCampaign) {
+          const id = state.selected === "__campaign__" ? game.settings.get(MODULE_ID, "campaignPreset") : state.selected;
+          await game.settings.set(MODULE_ID, "campaignPreset", id ?? "");
+          await game.settings.set(MODULE_ID, "campaignSustainAura", state.sustainAura);
+          await game.settings.set(MODULE_ID, "campaignMuteTransformation", state.muteTransformation);
+          await game.settings.set(MODULE_ID, "campaignMuteSustain", state.muteSustain);
+          state.selected = "__campaign__";
+        }
+        if (state.selected === "__campaign__") await actor.unsetFlag(MODULE_ID, "defaultPreset");
+        else await actor.setFlag(MODULE_ID, "defaultPreset", state.selected);
+        for (const [flag, setting] of [
+          ["sustainAura", "campaignSustainAura"],
+          ["muteTransformation", "campaignMuteTransformation"],
+          ["muteSustain", "campaignMuteSustain"]
+        ]) {
+          if (state.selected === "__campaign__" && state[flag] === game.settings.get(MODULE_ID, setting)) {
+            await actor.unsetFlag(MODULE_ID, flag);
+          } else await actor.setFlag(MODULE_ID, flag, state[flag]);
+        }
         await actor.setFlag(MODULE_ID, "transformationsGmOnly", state.transformationsGmOnly);
         await actor.setFlag(MODULE_ID, "transformationPresets", state.transformationPresets);
-        ui.notifications.info(`Transformation animation saved for ${actor.name}.`);
-      }
-    }, { action: "campaign", label: "Set as Campaign Default", icon: "fa-solid fa-globe",
-      type: "button", callback: async () => {
-        if (!game.user.isGM) return;
-        const presetId = state.selected === "__campaign__"
-          ? game.settings.get(MODULE_ID, "campaignPreset") : state.selected;
-        await game.settings.set(MODULE_ID, "campaignPreset", presetId ?? "");
-        await game.settings.set(MODULE_ID, "campaignSustainAura", state.sustainAura);
-        await game.settings.set(MODULE_ID, "campaignAudio", state.audioSrc);
-        await game.settings.set(MODULE_ID, "campaignAudioDb", state.audioDb);
-        await actor.unsetFlag(MODULE_ID, "audioDb");
-        await actor.unsetFlag(MODULE_ID, "audioSrc");
-        await actor.unsetFlag(MODULE_ID, "defaultPreset");
-        await actor.unsetFlag(MODULE_ID, "sustainAura");
-        state.selected = "__campaign__";
-        ui.notifications.info("Campaign transformation default updated.");
-        renderPanel(dialog.element.querySelector(".ctfx-panel"), context, state);
+        ui.notifications.info(`Transformations saved for ${actor.name}.`);
       }
     }, { action: "cancel", label: "Cancel", icon: "fa-solid fa-xmark", type: "button" }]
   });
   dialog.addEventListener("render", () => {
-    renderPanel(dialog.element.querySelector(".ctfx-panel"), context, state);
+    renderTransformationEditor(dialog.element.querySelector(".ctfx-panel"), actor, state);
   });
-  dialog.addEventListener("close", () => context.stopPreview?.());
   dialog.render({ force: true });
 }
-
-function renderPanel(panel, app, state) {
-  app.stopPreview?.();
-  const navigation = `<nav class="ctfx-pages" aria-label="Transformation configuration pages">
-    <button type="button" data-ctfx-page="animation" ${state.page === "animation" ? 'aria-current="page"' : ""}>Animation</button>
-    <button type="button" data-ctfx-page="presets" ${state.page === "presets" ? 'aria-current="page"' : ""}>Transformation Presets</button>
-    ${Object.keys(game.settings.get(MODULE_ID, "installedPacks") ?? {}).length === 0 ? '<a class="ctfx-more-animations" href="https://www.patreon.com/ChefsCauldron/posts/module-master-166505944" target="_blank" rel="noopener noreferrer">Get more animations here</a>' : ""}
-  </nav>`;
-  const setPage = () => {
-    panel.insertAdjacentHTML("afterbegin", navigation);
-    for (const button of panel.querySelectorAll("[data-ctfx-page]")) {
-      button.addEventListener("click", () => { state.page = button.dataset.ctfxPage; renderPanel(panel, app, state); });
-    }
-    const campaignButton = panel.closest(".ctfx-configuration")?.querySelector('[data-action="campaign"]');
-    if (campaignButton) campaignButton.hidden = state.page !== "animation";
-  };
-  if (state.page === "presets") {
-    renderTransformationPresetPage(panel, app, state, () => renderPanel(panel, app, state));
-    setPage();
-    return;
-  }
-  const presets = getAnimationCatalog();
-  const choices = value => [`<option value="" ${value === "" ? "selected" : ""}>None</option>`, ...Object.values(presets).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })).map(p =>
-    `<option value="${escapeHtml(p.id)}" ${p.id === value ? "selected" : ""}>${escapeHtml(p.name)}</option>`
-  )].join("");
-  if (state.selected !== "__campaign__" && state.selected && !presets[state.selected]) state.selected = "";
-  const campaignId = game.settings.get(MODULE_ID, "campaignPreset") ?? "";
-  const effectiveId = state.selected === "__campaign__" ? campaignId : state.selected;
-  const selected = presets[effectiveId] ?? DEFAULT_EFFECT;
-
-  panel.innerHTML = `
-    <div class="ctfx-editor">
-      <div class="ctfx-preview-column">
-        <div class="ctfx-preview">${effectiveId && presets[effectiveId] ? `<video aria-label="Animation preview" src="${escapeHtml(selected.introSrc || selected.src)}" playsinline></video><div class="ctfx-media-controls"><input data-preview="seek" type="range" min="0" max="1" step="0.01" value="0" aria-label="Preview position"><div><button type="button" data-preview="play" aria-label="Play preview"><i class="fa-solid fa-play"></i></button></div></div>` : `<div class="ctfx-empty"><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i><span>No animation selected</span></div>`}</div>
-        <div class="ctfx-campaign-note"><span>Campaign default</span><strong>${escapeHtml(presets[campaignId]?.name ?? "None")}</strong><small>Sustain Aura ${game.settings.get(MODULE_ID, "campaignSustainAura") ? "on" : "off"}</small></div>
-      </div>
-      <div class="ctfx-controls-column">
-        <div class="ctfx-fields">
-          <label class="ctfx-animation">Animation<select data-ctfx="preset"><option value="__campaign__" ${state.selected === "__campaign__" ? "selected" : ""}>Use campaign default</option>${choices(state.selected)}</select></label>
-          <label class="ctfx-toggle"><input data-ctfx="sustainAura" type="checkbox" ${state.sustainAura ? "checked" : ""}><span><strong>Sustain Aura</strong><small>Keep the aura playing during the transformation.</small></span></label>
-        </div>
-        <div class="ctfx-audio-section">
-          <div class="ctfx-audio">
-            <div class="ctfx-audio-title"><strong>Transformation audio</strong><button class="ctfx-clear-audio" data-ctfx="clear-audio" type="button" aria-label="Remove transformation audio" ${state.audioSrc ? "" : "hidden"}><i class="fa-solid fa-xmark" aria-hidden="true"></i> Remove</button></div>
-            <small>The transformation lasts 12 seconds unless sustain aura is checked.</small>
-            <file-picker data-ctfx="audio" type="audio" value="${escapeHtml(state.audioSrc)}" placeholder="No audio" aria-label="Transformation audio file"></file-picker>
-          </div>
-          <div class="ctfx-audio-panel" data-audio="panel" ${state.audioSrc ? "" : "hidden"}>
-            <div class="ctfx-audio-heading"><span>Audio level</span><output data-audio="gain">${state.audioDb} dB</output></div>
-            <input data-audio="level" type="range" min="-60" max="0" step="1" value="${state.audioDb}" aria-label="Transformation audio level in decibels">
-            <div class="ctfx-meter-row"><meter data-audio="meter" min="-60" max="0" low="-18" high="-3" optimum="-12" value="-60" aria-label="Audio output peak level"></meter><output data-audio="output">−∞ dBFS</output></div>
-            <small>Output during preview · 0 dB keeps the file's original volume.</small>
-          </div>
-        </div>
-      </div>
-    </div>`;
-  setPage();
-
-  const audioPicker = panel.querySelector('[data-ctfx="audio"]');
-  const clearAudio = panel.querySelector('[data-ctfx="clear-audio"]');
-  const preview = panel.querySelector("video");
-  const previewAudio = document.createElement("audio");
-  previewAudio.crossOrigin = "anonymous";
-  previewAudio.preload = "metadata";
-  const audioPanel = panel.querySelector('[data-audio="panel"]');
-  const level = panel.querySelector('[data-audio="level"]');
-  const gainLabel = panel.querySelector('[data-audio="gain"]');
-  const meter = panel.querySelector('[data-audio="meter"]');
-  const output = panel.querySelector('[data-audio="output"]');
-  let previewSrc = "", audioContext, gain, analyser, samples, meterFrame;
-  let disposed = false;
-  const resetMeter = () => { meter.value = -60; output.textContent = "−∞ dBFS"; };
-  const stopMeter = () => { cancelAnimationFrame(meterFrame); resetMeter(); };
-  const drawMeter = () => {
-    if (disposed || previewAudio.paused || previewAudio.ended) { stopMeter(); return; }
-    analyser.getFloatTimeDomainData(samples);
-    let peak = 0;
-    for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
-    const db = peak > 0 ? 20 * Math.log10(peak) : -Infinity;
-    meter.value = Math.max(-60, Math.min(0, db));
-    output.textContent = db > -60 ? `${db.toFixed(1)} dBFS` : "−∞ dBFS";
-    meterFrame = requestAnimationFrame(drawMeter);
-  };
-  const applyLevel = () => {
-    const volume = audioVolume(state.audioDb);
-    if (gain) { gain.gain.value = volume; previewAudio.volume = 1; }
-    else previewAudio.volume = volume;
-    gainLabel.textContent = `${state.audioDb} dB`;
-  };
-  const startAudio = () => {
-    if (disposed) return;
-    if (!audioContext) {
-      try {
-        audioContext = new AudioContext();
-        gain = audioContext.createGain();
-        analyser = audioContext.createAnalyser();
-        analyser.fftSize = 2048;
-        samples = new Float32Array(analyser.fftSize);
-        audioContext.createMediaElementSource(previewAudio).connect(gain);
-        gain.connect(analyser);
-        analyser.connect(audioContext.destination);
-      } catch (error) {
-        console.warn(`${MODULE_ID} | Audio meter unavailable`, error);
-      }
-    }
-    applyLevel();
-    audioContext?.resume().catch(() => {});
-    previewAudio.play().then(() => {
-      if (!disposed && analyser) { cancelAnimationFrame(meterFrame); drawMeter(); }
-    }).catch(() => {});
-  };
-  const syncAudio = () => {
-    if (disposed || !preview || !previewSrc) return;
-    if (Number.isFinite(previewAudio.duration) && preview.currentTime >= previewAudio.duration) {
-      previewAudio.pause(); stopMeter(); return;
-    }
-    if (Math.abs(previewAudio.currentTime - preview.currentTime) > 0.15) previewAudio.currentTime = preview.currentTime;
-    if (preview.paused || preview.ended || preview.seeking) { previewAudio.pause(); stopMeter(); }
-    else startAudio();
-  };
-  const setPreviewAudio = () => {
-    audioPanel.hidden = !state.audioSrc;
-    clearAudio.hidden = !state.audioSrc;
-    if (previewSrc === state.audioSrc) return;
-    previewAudio.pause(); stopMeter();
-    previewSrc = state.audioSrc;
-    if (previewSrc) previewAudio.src = previewSrc;
-    else previewAudio.removeAttribute("src");
-    previewAudio.load();
-    syncAudio();
-  };
-  level.addEventListener("input", () => {
-    state.audioDb = normalizeAudioDb(level.value);
-    applyLevel();
-  });
-  for (const event of ["play", "playing", "pause", "ended", "seeking", "seeked"]) preview?.addEventListener(event, syncAudio);
-  preview?.addEventListener("waiting", () => { previewAudio.pause(); stopMeter(); });
-  previewAudio.addEventListener("loadedmetadata", syncAudio);
-  previewAudio.addEventListener("ended", stopMeter);
-  previewAudio.addEventListener("error", () => { stopMeter(); output.textContent = "Audio unavailable"; });
-  app.stopPreview = () => {
-    disposed = true;
-    preview?.pause(); previewAudio.pause(); stopMeter();
-    previewAudio.removeAttribute("src"); previewAudio.load();
-    audioContext?.close().catch(() => {});
-  };
-  if (preview) {
-    preview.muted = true;
-    const play = panel.querySelector('[data-preview="play"]');
-    const seek = panel.querySelector('[data-preview="seek"]');
-    const refreshControls = () => {
-      play.setAttribute("aria-label", preview.paused ? "Play preview" : "Pause preview");
-      play.firstElementChild.className = `fa-solid fa-${preview.paused ? "play" : "pause"}`;
-      seek.disabled = !Number.isFinite(preview.duration);
-      seek.max = Number.isFinite(preview.duration) ? preview.duration : 1;
-      seek.value = preview.currentTime;
-    };
-    play.addEventListener("click", () => {
-      if (preview.paused) preview.play().catch(() => {});
-      else preview.pause();
-    });
-    seek.addEventListener("input", () => { preview.currentTime = Number(seek.value); syncAudio(); });
-    for (const event of ["play", "pause", "ended", "timeupdate", "loadedmetadata"]) preview.addEventListener(event, refreshControls);
-    refreshControls();
-  }
-  applyLevel();
-  setPreviewAudio();
-  const readAudio = () => {
-    state.audioSrc = String(audioPicker.value ?? "").trim();
-    setPreviewAudio();
-  };
-  audioPicker.addEventListener("change", readAudio);
-  audioPicker.addEventListener("input", readAudio);
-  clearAudio.addEventListener("click", () => {
-    audioPicker.value = "";
-    state.audioSrc = "";
-    setPreviewAudio();
-  });
-  const select = panel.querySelector('[data-ctfx="preset"]');
-  select.addEventListener("change", async () => {
-    state.selected = select.value;
-    if (state.selected === "__campaign__") {
-      state.sustainAura = game.settings.get(MODULE_ID, "campaignSustainAura");
-      state.audioSrc = game.settings.get(MODULE_ID, "campaignAudio") ?? "";
-      state.audioDb = normalizeAudioDb(game.settings.get(MODULE_ID, "campaignAudioDb"));
-    }
-    renderPanel(panel, app, state);
-  });
-  panel.querySelector('[data-ctfx="sustainAura"]').addEventListener("change", event => {
-    state.sustainAura = event.target.checked;
-  });
-}
-
-function normalizeAudioDb(value) {
-  const number = Number(value);
-  return Number.isFinite(number) ? Math.max(-60, Math.min(0, number)) : 0;
-}
-
-function audioVolume(db) { return Math.pow(10, normalizeAudioDb(db) / 20); }
-
-async function rememberSelection(app, id) {
-  if (!game.user.isGM) return;
-  if (id === "__campaign__") return app.actor.unsetFlag(MODULE_ID, "defaultPreset");
-  await app.actor.setFlag(MODULE_ID, "defaultPreset", id);
-}
-
 
 function patchTransformationMethods() {
   const proto = CONFIG.Actor.documentClass?.prototype;
@@ -675,27 +531,13 @@ function patchTransformationMethods() {
 
   proto.transformInto = async function(source, settings, options) {
     const {ctfxPresetSettings, ...nativeOptions} = options ?? {};
-    const {id: presetId, preset, sustainAura, audioSrc, audioDb} = effectSettingsForTarget(this, ctfxPresetSettings);
-    transformingSelections.set(this.uuid, preset ? { presetId, sustainAura } : null);
-    const tokens = this.isToken ? [this.token?.object] : this.getActiveTokens?.() ?? [];
-    if ( preset ) for ( const token of tokens.filter(Boolean) ) attachEffect(token, { ...preset, sustainAura });
-    let stopAudio = () => {};
-    if (audioSrc) {
-      try {
-        transformationAudio ??= createTransformationAudio(game);
-        stopAudio = transformationAudio.start(audioSrc, audioVolume(audioDb), {loop: sustainAura});
-      } catch (error) { console.warn(`${MODULE_ID} | Transformation audio failed`, error); }
-    }
-    let audioBoundToAnimation = false;
-    for (const token of tokens.filter(Boolean)) {
-      const effect = activeEffects.get(token.document.uuid);
-      const animation = effect?.introVideo ?? effect?.video;
-      if (!animation) continue;
-      audioBoundToAnimation = true;
-      effect.stopAudio = stopAudio;
-      if (!sustainAura) animation.addEventListener("ended", stopAudio, {once: true});
-      animation.addEventListener("error", stopAudio, {once: true});
-    }
+    const {id: presetId, preset, sustainAura, muteTransformation, muteSustain} = effectSettingsForTarget(this, ctfxPresetSettings);
+    const muteRevert = !!muteTransformation;
+    transformingSelections.set(this.uuid, preset ? {presetId, sustainAura, muteRevert} : null);
+    const tokens = this.isToken ? [this.token?.object] : this.getActiveTokens?.(true) ?? [];
+    if ( preset ) for ( const token of tokens.filter(Boolean) ) attachEffect(token, { ...preset, sustainAura, muteTransformation, muteSustain });
+    const primary = tokens.find(Boolean);
+    if (primary && (preset?.introAudioSrc || preset?.sustainAudioSrc)) transformationAudio.bind(activeEffects.get(primary.document.uuid));
     const cues = [];
     if ( preset ) {
       // Warm the same texture cache used by Token.draw during the buildup.
@@ -716,28 +558,22 @@ function patchTransformationMethods() {
         resizingTokens.add(token.document);
         crossfadeTokens.add(token.document.uuid);
       }
+      if (this.isToken && this.token) pendingUnlinked.set(this.token, {id: preset?.id ?? "", muteRevert});
       const result = await transformInto.call(this, source, settings, nativeOptions);
-      if (result == null) stopAudio();
-      else if (!audioBoundToAnimation) {
-        if (sustainAura && tokens.some(Boolean)) {
-          for (const token of tokens.filter(Boolean)) {
-            const key = token.document.uuid;
-            audioWithoutEffect.get(key)?.();
-            audioWithoutEffect.set(key, stopAudio);
-          }
-        } else if (!sustainAura) setTimeout(stopAudio, 12000);
-        else stopAudio();
-      }
+      // Unlinked D&D actors skip dnd5e.transformActor, so remember the choice
+      // even after a one-shot intro has been removed.
+      if (this.isToken && this.token && result != null) unlinkedPresets.set(this.token, {id: preset?.id ?? "", muteRevert});
       if ( preset && result == null ) for ( const token of tokens.filter(Boolean) ) removeEffect(token.document.uuid);
       return result;
     } catch (error) {
-      stopAudio();
       for ( const token of tokens.filter(Boolean) ) removeEffect(token.document.uuid);
       throw error;
     } finally {
       for ( const cue of cues ) cue.release();
       for ( const token of tokens.filter(Boolean) ) transformationCues.delete(token.document.uuid);
       for (const token of tokens.filter(Boolean)) {
+        releasePortrait(token);
+        pendingUnlinked.delete(token.document);
         resizingTokens.delete(token.document);
         crossfadeTokens.delete(token.document.uuid);
       }
@@ -746,21 +582,32 @@ function patchTransformationMethods() {
   };
 
   if ( revertOriginalForm ) proto.revertOriginalForm = async function(options) {
-    const tokens = this.isToken ? [this.token?.object] : this.getActiveTokens?.() ?? [];
-    const unlinked = this.isToken ? this.token : null;
+    const tokens = this.isToken ? [this.token?.object] : this.getActiveTokens?.(true) ?? [];
+    const saved = this.getFlag(MODULE_ID, "preset");
+    let audioAssigned = false;
     for ( const token of tokens.filter(Boolean) ) {
-      fadeEffect(token.document.uuid);
-      audioWithoutEffect.get(token.document.uuid)?.();
-      audioWithoutEffect.delete(token.document.uuid);
-      resizingTokens.add(token.document);
-      crossfadeTokens.add(token.document.uuid);
+      const doc = token.document;
+      const running = activeEffects.get(doc.uuid)?.preset;
+      const local = this.isToken ? doc.getFlag(MODULE_ID, "formCue") ?? unlinkedPresets.get(doc) : null;
+      const id = running?.id ?? local?.id ?? saved;
+      resizingTokens.add(doc);
+      crossfadeTokens.add(doc.uuid);
+      if (id) {
+        const muted = local?.muteRevert ?? this.getFlag(MODULE_ID, "muteRevert")
+          ?? running?.muteTransformation ?? this.getFlag(MODULE_ID, "muteTransformation");
+        revertPresets.set(doc, {id, audio: !muted && !audioAssigned});
+        audioAssigned = true;
+      }
     }
+    const unlinked = this.isToken ? this.token : null;
     if (unlinked) revertingUnlinked.add(unlinked);
     try {
       return await revertOriginalForm.call(this, options);
     } finally {
       if (unlinked) revertingUnlinked.delete(unlinked);
       for (const token of tokens.filter(Boolean)) {
+        revertPresets.delete(token.document);
+        releasePortrait(token);
         resizingTokens.delete(token.document);
         crossfadeTokens.delete(token.document.uuid);
       }
@@ -769,7 +616,7 @@ function patchTransformationMethods() {
   Object.defineProperty(proto, PATCHED, { value: true });
 }
 
-function createEffectVideo() {
+function createEffectVideo(tokenBlend) {
   if ( !effectLayer?.isConnected ) {
     effectLayer = document.createElement("div");
     effectLayer.id = "ctfx-effect-layer";
@@ -782,14 +629,50 @@ function createEffectVideo() {
   const video = document.createElement("video");
   video.className = "ctfx-token-effect";
   video.style.cssText = "position:absolute;display:block;width:0;height:0;max-width:none;max-height:none;margin:0;padding:0;border:0;object-fit:contain;pointer-events:none;transform:translate(-50%,-50%);mix-blend-mode:screen;";
+  // Transparent silhouette effects need to darken the portrait beneath them.
+  if (tokenBlend === "normal") video.style.mixBlendMode = "normal";
   effectLayer.append(video);
   return video;
+}
+
+// Start only once the token update succeeds. Keep an existing loop on its
+// current frame, or borrow just the loop visual for a non-sustained form.
+function playRevertAura(document, {id, audio, size}) {
+  if (!canvas.ready || document.parent !== canvas.scene || typeof id !== "string") return;
+  const token = document.object;
+  if (!token || token.destroyed || (document.hidden && !game.user.isGM)) return;
+  const key = document.uuid;
+  let effect = activeEffects.get(key);
+  if (effect?.reverting) return effect;
+  const continuing = effect && effect.fadingAt === undefined && !effect.introVideo && effect.preset.id === id;
+  if (!continuing) {
+    const catalog = getAnimationCatalog();
+    if (!Object.hasOwn(catalog, id) || !catalog[id].src) return;
+    attachEffect(token, {...catalog[id], sustainAura: true}, {resumeLoop: true});
+    effect = activeEffects.get(key);
+    effect.video.style.opacity = "0";
+  }
+  effect.outgoingFigure = effect.figure ?? figurineProfile(token, id);
+  effect.reverting = true;
+  effect.fadeIn = !continuing;
+  effect.holdUntil = performance.now() + REVERT_LEAD_MS;
+  if (Number.isFinite(size) && size > 0) effect.size = createEffectSize(size, performance.now());
+  if (audio) effect.endRevertAudio = transformationAudio.revert(effect);
+  scheduleRevertFade(key, effect, REVERT_LEAD_MS + EFFECT_RESIZE_MS);
+  return effect;
+}
+
+function scheduleRevertFade(key, effect, delay) {
+  clearTimeout(effect.fadeTimer);
+  clearTimeout(effect.audioTimer);
+  effect.fadingAt = undefined;
+  fadeEffect(key, delay);
 }
 
 function attachEffect(token, preset, { resumeLoop = false } = {}) {
   const key = token.document.uuid;
   removeEffect(key);
-  const video = createEffectVideo();
+  const video = createEffectVideo(preset.tokenBlend);
   video.src = preset.src;
   const loopStart = Number(preset.loopStart) || 0;
   const sustainAura = preset.sustainAura !== false;
@@ -798,21 +681,25 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
   video.autoplay = !preset.introSrc || resumeLoop;
   video.playsInline = true;
   video.style.opacity = String(preset.introSrc && !resumeLoop ? 0 : preset.opacity ?? 1);
+  let introVideo = null;
   const playPoweredLoop = () => {
-    if ( !sustainAura && !preset.introSrc ) video.loop = false;
     if ( loopStart > 0 ) {
       if ( video.readyState >= HTMLMediaElement.HAVE_METADATA ) video.currentTime = loopStart;
       else video.addEventListener("loadedmetadata", () => { video.currentTime = loopStart; video.play().catch(() => {}); }, { once: true });
     }
-    video.play().catch(() => {});
+    video.play().catch(() => {
+      if (activeEffects.get(key)?.video === video) removeEffect(key);
+    });
   };
   if ( !preset.introSrc || resumeLoop ) playPoweredLoop();
+  video.addEventListener("error", () => {
+    if (activeEffects.get(key)?.video === video && !introVideo) removeEffect(key);
+  }, {once: true});
   if ( loopStart > 0 && sustainAura ) video.addEventListener("ended", playPoweredLoop);
   if ( !sustainAura && !preset.introSrc ) video.addEventListener("ended", () => removeEffect(key), { once: true });
 
-  let introVideo = null;
   if ( preset.introSrc && !resumeLoop ) {
-    introVideo = createEffectVideo();
+    introVideo = createEffectVideo(preset.tokenBlend);
     introVideo.className = "ctfx-token-effect ctfx-token-intro";
     introVideo.src = preset.introSrc;
     introVideo.muted = true;
@@ -820,12 +707,12 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
     introVideo.playsInline = true;
     introVideo.style.opacity = String(preset.opacity ?? 1);
     const beginLoop = () => {
-      if ( !introVideo || activeEffects.get(key)?.fadingAt !== undefined ) return;
+      const current = activeEffects.get(key);
+      if (!introVideo || current?.introVideo !== introVideo || current.fadingAt !== undefined) return;
       introVideo.remove();
       introVideo = null;
-      const current = activeEffects.get(key);
-      if (current) current.introVideo = null;
-      if ( !sustainAura ) {
+      current.introVideo = null;
+      if (!sustainAura || video.error) {
         removeEffect(key);
         return;
       }
@@ -840,6 +727,8 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
   const createdAt = performance.now();
   const effect = {
     video, introVideo, token, preset, frame: null, createdAt,
+    ground: createGroundEffect(preset),
+    spill: createFigurineAura(preset),
     size: createEffectSize(tokenEffectSize(token), createdAt)
   };
   const update = () => {
@@ -851,10 +740,13 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
       removeEffect(key);
       return;
     }
-    if (!transformationPending && !isActorTransformed(token.document?.actor, token)) fadeEffect(key);
+    if (!effect.reverting && !transformationPending && !isActorTransformed(token.document?.actor, token)) fadeEffect(key);
     let opacityFactor = 1;
     if (effect.fadingAt !== undefined) {
-      opacityFactor = Math.max(0, 1 - (performance.now() - effect.fadingAt) / EFFECT_FADE_MS);
+      const now = performance.now();
+      const t = Math.min(1, Math.max(0, (now - effect.fadingAt) / EFFECT_FADE_MS));
+      opacityFactor = effect.reverting ? 1 - t * t * (3 - 2 * t) : 1 - t;
+      if (effect.fadeIn) opacityFactor *= Math.min(1, (now - effect.createdAt) / 140);
     } else if (!sustainAura) {
       const animation = introVideo ?? video;
       if (Number.isFinite(animation.duration) && animation.duration > 0) {
@@ -863,12 +755,17 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
         if (opacityFactor < 1) effect.stopAudio?.();
       }
     }
-    const opacity = (preset.opacity ?? 1) * opacityFactor;
+    const drawing = formDraws.has(token) && token.renderable === false;
+    const visible = drawing ? token.isVisible === true : token.visible !== false;
+    const opacity = visible ? (preset.opacity ?? 1) * opacityFactor : 0;
     video.style.opacity = String(introVideo ? 0 : opacity);
     if (introVideo) introVideo.style.opacity = String(opacity);
     const point = canvas.stage.worldTransform.apply(token.center);
     const zoom = canvas.stage.scale.x;
-    const worldSize = updateEffectSize(effect.size, tokenEffectSize(token), performance.now());
+    const now = performance.now();
+    const worldSize = now < effect.holdUntil ? effect.size.from
+      : updateEffectSize(effect.size, tokenEffectSize(token), now);
+    effect.ground?.update({token, clock: introVideo ?? video, intro: !!introVideo, size: worldSize, opacity});
     const size = worldSize * zoom * (Number(preset.scale) || 1);
     video.style.width = `${size}px`;
     video.style.height = `${size}px`;
@@ -880,30 +777,59 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
       introVideo.style.left = `${point.x}px`;
       introVideo.style.top = `${point.y}px`;
     }
+    if (effect.spill) {
+      const hold = effect.reverting && now < effect.holdUntil + EFFECT_RESIZE_MS/2;
+      if (hold) effect.figure = effect.outgoingFigure;
+      else if (!drawing) {
+        // The texture can disappear before draw() hides the placeable, or
+        // resolve to a temporary blank while the snapshots are crossfading.
+        // Keep sampling the moving effect with the last usable silhouette.
+        const figure = figurineProfile(token, preset.id);
+        const swapping = crossfadeTokens.has(key) || formDraws.has(token);
+        if (figure || !swapping) effect.figure = figure;
+      }
+      try {
+        effect.spill.update(introVideo ?? video, effect.figure, !!introVideo);
+      } catch (error) {
+        // If a browser rejects canvas sampling, keep normal playback and cleanup intact.
+        effect.spill.destroy();
+        effect.spill = null;
+        console.warn(MODULE_ID, "Using the original aura for this token", error);
+      }
+    }
     effect.frame = requestAnimationFrame(update);
   };
   activeEffects.set(key, effect);
   effect.frame = requestAnimationFrame(update);
 }
 
-function fadeEffect(key) {
+function fadeEffect(key, holdMs = 0) {
   const effect = activeEffects.get(key);
   if (!effect || effect.fadingAt !== undefined) return;
-  effect.fadingAt = performance.now();
-  effect.stopAudio?.();
+  effect.fadingAt = performance.now() + holdMs;
+  if (effect.reverting) {
+    effect.audioTimer = setTimeout(() => {
+      effect.endRevertAudio?.();
+      effect.stopAudio?.();
+    }, holdMs);
+  } else effect.stopAudio?.();
   effect.fadeTimer = setTimeout(() => {
     if (activeEffects.get(key) === effect) removeEffect(key);
-  }, EFFECT_FADE_MS);
+  }, holdMs + EFFECT_FADE_MS);
 }
 
 function removeEffect(key) {
   transformationCues.get(key)?.release();
   const effect = activeEffects.get(key);
   if ( !effect ) return;
+  clearTimeout(effect.audioTimer);
+  effect.endRevertAudio?.();
   effect.stopAudio?.();
   clearTimeout(effect.fadeTimer);
   cancelAnimationFrame(effect.frame);
+  effect.spill?.destroy();
   effect.video.remove();
+  effect.ground?.destroy();
   effect.introVideo?.remove();
   activeEffects.delete(key);
   if ( !activeEffects.size ) {
@@ -918,16 +844,9 @@ function asElement(value) {
   return null;
 }
 
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>'"]/g, c => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;"
-  })[c]);
-}
-
 Hooks.on("canvasTearDown", () => {
-  transformationAudio?.stopAll();
-  audioWithoutEffect.clear();
   manualVisuals.clear();
   cancelTokenCrossfades();
   for ( const key of [...activeEffects.keys()] ) removeEffect(key);
+  transformationAudio?.stopAll();
 });

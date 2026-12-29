@@ -73,7 +73,34 @@ function snapshot(mesh, renderer) {
   };
 }
 
+// Locally, preserve the outgoing portrait before a resize can clear the mesh.
+// Other clients capture it in the synchronous update/create hook.
+const prepared = new Map();
+
+function capture(token, renderer) {
+  const mesh = token?.mesh;
+  if (!renderer || !mesh || mesh.destroyed || mesh.visible === false || token.isVisible === false) return;
+  try { return snapshot(mesh, renderer); }
+  catch (error) { console.warn("chefs-transformations | Portrait capture failed", error); }
+}
+
+export function preparePortrait(token) {
+  if (!token?.mesh || running.has(token)) return;
+  releasePortrait(token);
+  const portrait = capture(token, canvas.app?.renderer);
+  if (portrait) {
+    portrait.container.visible = false;
+    prepared.set(token, portrait);
+  }
+}
+
+export function releasePortrait(token) {
+  prepared.get(token)?.destroy();
+  prepared.delete(token);
+}
+
 export function cancelTokenCrossfades() {
+  for (const token of prepared.keys()) releasePortrait(token);
   for ( const cancel of [...running.values()] ) cancel();
 }
 
@@ -85,16 +112,17 @@ function refreshDestinationSize(token) {
   token.applyRenderFlags();
 }
 
-export async function crossfadeToken(token, { duration = 600 } = {}) {
+export async function crossfadeToken(token, { duration = 600, beforeFade, source = token } = {}) {
   running.get(token)?.();
+  if (source !== token) running.get(source)?.();
   const renderer = canvas.app?.renderer;
   let outgoing, incoming, capturing = false, cancelled = false, cleaned = false;
   let frame, finish;
   const hiddenMeshes = new Map();
   const hideLiveMesh = () => {
     if ( capturing || cleaned ) return;
-    const mesh = token.mesh;
-    if ( mesh && !mesh.destroyed ) {
+    for (const mesh of [token.mesh, source !== token && !source.destroyed && source.mesh]) {
+      if (!mesh || mesh.destroyed) continue;
       if ( !hiddenMeshes.has(mesh) ) hiddenMeshes.set(mesh, mesh.renderable);
       mesh.renderable = false;
     }
@@ -117,20 +145,31 @@ export async function crossfadeToken(token, { duration = 600 } = {}) {
   const cancel = () => { cancelled = true; cleanup(); finish?.(); };
   running.set(token, cancel);
   try {
-    if ( renderer && token.isVisible !== false && token.mesh?.renderable ) outgoing = snapshot(token.mesh, renderer);
+    outgoing = prepared.get(source) ?? capture(source, renderer);
+    prepared.delete(source);
     // The update has already committed with native animation disabled.
-    if ( outgoing ) {
+    if ( renderer && (outgoing || token.isVisible !== false) ) {
       renderer.on("prerender", hideLiveMesh);
       hideLiveMesh();
     }
     // Fulfil the pending redraw ourselves and await it. Otherwise applying
     // its leftover redraw flag starts another asynchronous clear/load cycle
     // just as the incoming image is captured.
-    token.renderFlags?.clear();
-    await token.draw();
+    if (source === token) {
+      token.renderFlags?.clear();
+      await token.draw();
+    } else {
+      // _onCreate already started draw(). A second draw would clear the
+      // new mesh again and can expose the destination for one frame.
+      const deadline = performance.now() + 5000;
+      while (!token.mesh?.parent || token.renderable === false) {
+        if (cancelled || token.destroyed || !canvas.ready || performance.now() > deadline) return;
+        await new Promise(resolve => { finish = resolve; frame = requestAnimationFrame(resolve); });
+      }
+    }
     if ( cancelled || token.destroyed ) return;
     refreshDestinationSize(token);
-    if ( !outgoing ) return;
+    if (!renderer || (!outgoing && token.isVisible === false)) return;
     const mesh = token.mesh;
     if ( !mesh || mesh.destroyed ) return;
     // Capture at the destination's actual dimensions; the render guard is
@@ -142,13 +181,13 @@ export async function crossfadeToken(token, { duration = 600 } = {}) {
     finally { capturing = false; hideLiveMesh(); }
     if ( !incoming ) return;
     incoming.container.alpha = 0;
-    const started = performance.now();
+    const started = performance.now() + (beforeFade?.() ?? 0);
     await new Promise(resolve => {
       finish = resolve;
       const tick = () => {
         if ( cancelled || token.destroyed || !canvas.ready ) { resolve(); return; }
         const t = Math.min(1, Math.max(0, (performance.now() - started) / Math.max(1, duration)));
-        outgoing.container.alpha = 1 - t;
+        if (outgoing) outgoing.container.alpha = 1 - t;
         incoming.container.alpha = t;
         if ( t === 1 ) resolve();
         else frame = requestAnimationFrame(tick);
@@ -158,7 +197,7 @@ export async function crossfadeToken(token, { duration = 600 } = {}) {
   } catch (error) {
     // An unsupported snapshot renderer must not leave an invisible token.
     console.error("chefs-transformations | Snapshot crossfade failed", error);
-    if ( !cancelled && !token.destroyed ) {
+    if ( !cancelled && !token.destroyed && source === token ) {
       await token.draw();
       refreshDestinationSize(token);
     }
