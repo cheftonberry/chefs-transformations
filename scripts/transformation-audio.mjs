@@ -158,7 +158,7 @@ export function createTransformationAudio(game) {
     revert(effect) {
       const src = effect.preset.sustainAudioSrc;
       if (!src || !game.audio) return;
-      const uuid = effect.token.document.uuid;
+      const uuid = effect.audioTokenUuid ?? effect.token.document.uuid;
       const current = [...active].find(([, e]) => e.tokenUuid === uuid && e.current?.looping);
       const track = current?.[1].current ?? prepare(src);
       if (!track) return;

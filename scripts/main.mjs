@@ -274,7 +274,15 @@ function registerManualTransformationHooks() {
       return;
     }
     const figure = figurineProfile(source, cue.id);
-    removeEffect(source.document.uuid);
+    // D&D creates a new document for unlinked tokens. Carry the playing
+    // media and the already uploaded floor texture across that ID change.
+    const oldKey = source.document.uuid;
+    const running = activeEffects.get(oldKey);
+    if (running && !running.introVideo && running.preset.id === cue.id &&
+        !running.reverting && !activeEffects.has(document.uuid) &&
+        (!document.hidden || game.user.isGM)) {
+      running.retarget(document.object);
+    } else removeEffect(oldKey);
     const aura = playRevertAura(document, cue);
     if (aura) aura.outgoingFigure = figure;
     showFormChange(document, aura, source);
@@ -644,7 +652,7 @@ function playRevertAura(document, {id, audio, size}) {
   const key = document.uuid;
   let effect = activeEffects.get(key);
   if (effect?.reverting) return effect;
-  const continuing = effect && effect.fadingAt === undefined && !effect.introVideo && effect.preset.id === id;
+  const continuing = effect && !effect.introVideo && effect.preset.id === id && !effect.video.error;
   if (!continuing) {
     const catalog = getAnimationCatalog();
     if (!Object.hasOwn(catalog, id) || !catalog[id].src) return;
@@ -670,10 +678,15 @@ function scheduleRevertFade(key, effect, delay) {
 }
 
 function attachEffect(token, preset, { resumeLoop = false } = {}) {
-  const key = token.document.uuid;
+  let key = token.document.uuid;
   removeEffect(key);
   const video = createEffectVideo(preset.tokenBlend);
+  video.preload = "auto";
   video.src = preset.src;
+  // In Free Pack 2 the Eldritch sustain foreground contains only a teal
+  // outline. Keep its media clock for the floor, audio and reversion.
+  const hideOutline = preset.id === "eldritch-awakening" && !!preset.groundSrc;
+  if (hideOutline) video.style.visibility = "hidden";
   const loopStart = Number(preset.loopStart) || 0;
   const sustainAura = preset.sustainAura !== false;
   video.loop = sustainAura && loopStart <= 0;
@@ -727,6 +740,13 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
   const createdAt = performance.now();
   const effect = {
     video, introVideo, token, preset, frame: null, createdAt,
+    audioTokenUuid: key,
+    retarget(next) {
+      activeEffects.delete(key);
+      key = next.document.uuid;
+      token = effect.token = next;
+      activeEffects.set(key, effect);
+    },
     ground: createGroundEffect(preset),
     spill: createFigurineAura(preset),
     size: createEffectSize(tokenEffectSize(token), createdAt)
@@ -755,17 +775,37 @@ function attachEffect(token, preset, { resumeLoop = false } = {}) {
         if (opacityFactor < 1) effect.stopAudio?.();
       }
     }
-    const drawing = formDraws.has(token) && token.renderable === false;
-    const visible = drawing ? token.isVisible === true : token.visible !== false;
+    const drawing = formDraws.has(token);
+    // A replacement placeable can be invisible until its first draw. Use
+    // the same sight gate as the portrait snapshots throughout the handoff.
+    const visible = drawing ? token.isVisible !== false : token.visible !== false;
     const opacity = visible ? (preset.opacity ?? 1) * opacityFactor : 0;
     video.style.opacity = String(introVideo ? 0 : opacity);
-    if (introVideo) introVideo.style.opacity = String(opacity);
+    if (introVideo) {
+      introVideo.style.opacity = String(opacity);
+      if (hideOutline) {
+        // Trim only the baked outline when it is exposed. The portal and
+        // the impact flash use the same pixels during the windup.
+        const t = introVideo.currentTime;
+        introVideo.style.maskImage = t < 2.55 || t >= 5.70
+          ? "radial-gradient(circle closest-side, transparent 26%, black 29%)" : "";
+        if (t >= 6.17) introVideo.style.opacity = "0";
+      }
+    }
     const point = canvas.stage.worldTransform.apply(token.center);
     const zoom = canvas.stage.scale.x;
     const now = performance.now();
     const worldSize = now < effect.holdUntil ? effect.size.from
       : updateEffectSize(effect.size, tokenEffectSize(token), now);
-    effect.ground?.update({token, clock: introVideo ?? video, intro: !!introVideo, size: worldSize, opacity});
+    if (effect.ground) {
+      try {
+        effect.ground.update({token, clock: introVideo ?? video, intro: !!introVideo, size: worldSize, opacity});
+      } catch (error) {
+        console.warn(MODULE_ID, "Floor playback failed", error);
+        effect.ground.destroy();
+        effect.ground = null;
+      }
+    }
     const size = worldSize * zoom * (Number(preset.scale) || 1);
     video.style.width = `${size}px`;
     video.style.height = `${size}px`;

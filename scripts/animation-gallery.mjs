@@ -2,7 +2,7 @@ import {getAnimationCatalog} from "./animation-catalog.mjs";
 import {BUILTIN_PRESETS} from "./builtin-presets.mjs";
 
 const MODULE_ID = "chefs-transformations";
-const PREVIEW_REVISION = "43649e9cbebc";
+const PREVIEW_REVISION = "131-eldritch";
 const {ApplicationV2, HandlebarsApplicationMixin} = foundry.applications.api;
 
 // Deliberately separate from the playable catalog. These are flattened samples,
